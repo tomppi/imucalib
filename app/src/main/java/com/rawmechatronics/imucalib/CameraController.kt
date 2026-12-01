@@ -199,6 +199,7 @@ class CameraController(
     private val imageListener: ImageReader.OnImageAvailableListener,
     private val onError: (String) -> Unit,
     private val onSizeFailed: (Size) -> Unit,
+    private val secondaryImageListener: ImageReader.OnImageAvailableListener? = null,
 ) {
     private val thread = HandlerThread("imucalib-camera").apply { start() }
     private val handler = Handler(thread.looper)
@@ -209,9 +210,11 @@ class CameraController(
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
+    private var secondaryReader: ImageReader? = null
     private var texture: SurfaceTexture? = null
     private var preview: Surface? = null
     private var info: CameraInfo? = null
+    private var stereoRig: StereoRig? = null
     private var settings: CaptureSettings? = null
     private var analysisSize: Size? = null
 
@@ -231,6 +234,12 @@ class CameraController(
     @Volatile var actualIso: Int = 0
         private set
 
+    /** Physical SCALER_CROP_REGION diagnostics recorded into session metadata. */
+    @Volatile var wideCropDesc: String = ""
+        private set
+    @Volatile var uwCropDesc: String = ""
+        private set
+
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
@@ -244,20 +253,40 @@ class CameraController(
                 af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExposureNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIso = it }
+            val rig = stereoRig
+            if (rig != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                val phys = result.physicalCameraTotalResults
+                phys[rig.widePhysicalId]?.get(CaptureResult.SCALER_CROP_REGION)?.let { r ->
+                    wideCropDesc = "${r.left},${r.top},${r.width()},${r.height()}"
+                }
+                phys[rig.uwPhysicalId]?.get(CaptureResult.SCALER_CROP_REGION)?.let { r ->
+                    uwCropDesc = "${r.left},${r.top},${r.width()},${r.height()}"
+                }
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun open(info: CameraInfo, texture: SurfaceTexture, analysis: Size, settings: CaptureSettings) = handler.post {
+    fun open(
+        info: CameraInfo,
+        texture: SurfaceTexture,
+        analysis: Size,
+        settings: CaptureSettings,
+        stereo: StereoRig? = null,
+    ) = handler.post {
         closeNow()
         val gen = generation
         this.info = info
+        this.stereoRig = stereo
         this.settings = settings
         this.analysisSize = analysis
         this.texture = texture
+        this.wideCropDesc = ""
+        this.uwCropDesc = ""
         preview = Surface(texture)
+        val openId = stereo?.logicalCameraId ?: info.id
         try {
-            mgr.openCamera(info.id, executor, object : CameraDevice.StateCallback() {
+            mgr.openCamera(openId, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     if (gen != generation) {
                         d.close()
@@ -295,14 +324,35 @@ class CameraController(
         val size = analysisSize ?: return
         val surface = preview ?: return
         val inf = info ?: return
+        val rig = stereoRig
         session?.close()
         session = null
         retireReader()
         inf.previewFor(size).let { texture?.setDefaultBufferSize(it.width, it.height) }
-        val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
+        val maxImgs = if (rig != null) 4 else 3
+        val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, maxImgs)
         r.setOnImageAvailableListener(imageListener, imageHandler)
         reader = r
-        val outputs = listOf(OutputConfiguration(surface), OutputConfiguration(r.surface))
+        val r1 = if (rig != null && secondaryImageListener != null) {
+            val usz = rig.uwAnalysisSize
+            ImageReader.newInstance(usz.width, usz.height, ImageFormat.YUV_420_888, maxImgs).also {
+                it.setOnImageAvailableListener(secondaryImageListener, imageHandler)
+            }
+        } else null
+        secondaryReader = r1
+
+        val outputs = ArrayList<OutputConfiguration>(3)
+        outputs += OutputConfiguration(surface)
+        outputs += OutputConfiguration(r.surface).apply {
+            if (rig != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                setPhysicalCameraId(rig.widePhysicalId)
+            }
+        }
+        if (r1 != null && rig != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            outputs += OutputConfiguration(r1.surface).apply {
+                setPhysicalCameraId(rig.uwPhysicalId)
+            }
+        }
         val cfg = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             outputs,
@@ -348,7 +398,12 @@ class CameraController(
         return d.createCaptureRequest(template).also { b ->
             preview?.let { b.addTarget(it) }
             b.addTarget(r.surface)
+            secondaryReader?.let { b.addTarget(it.surface) }
             b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            if (stereoRig != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                // Match EasyScanner's exact 1.0x logical multi-camera crop so Kalibr intrinsics align 1:1.
+                runCatching { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
+            }
             pickFpsRange(inf.fpsRanges, st.targetFps)?.let {
                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
@@ -385,6 +440,11 @@ class CameraController(
     }
 
     private fun retireReader() {
+        secondaryReader?.let { old1 ->
+            secondaryReader = null
+            old1.setOnImageAvailableListener(null, null)
+            imageHandler.post { old1.close() }
+        }
         val old = reader ?: return
         reader = null
         old.setOnImageAvailableListener(null, null)

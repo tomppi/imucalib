@@ -19,10 +19,12 @@ class RosBagWriter(private val outFile: File) : AutoCloseable {
 
     companion object {
         const val TOPIC_IMAGE = "/cam0/image_raw"
+        const val TOPIC_IMAGE_CAM1 = "/cam1/image_raw"
         const val TOPIC_IMU = "/imu0"
 
         private const val CONN_IMAGE = 0
         private const val CONN_IMU = 1
+        private const val CONN_IMAGE_CAM1 = 2
 
         private const val OP_MSG_DATA: Byte = 0x02
         private const val OP_BAG_HEADER: Byte = 0x03
@@ -102,8 +104,10 @@ class RosBagWriter(private val outFile: File) : AutoCloseable {
     private var closed = false
 
     private var imageSeq = 0
+    private var imageCam1Seq = 0
     private var imuSeq = 0
     private var imageConnWritten = false
+    private var imageCam1ConnWritten = false
     private var imuConnWritten = false
 
     private val chunkBuf = ByteArrayOutputStream(256 * 1024)
@@ -121,18 +125,25 @@ class RosBagWriter(private val outFile: File) : AutoCloseable {
         writeBagHeaderPlaceholder()
     }
 
-    /** Writes one uncompressed 8-bit monochrome camera frame to `/cam0/image_raw`. */
-    fun writeMono8Image(timestampNs: Long, width: Int, height: Int, mono8: ByteArray) {
+    /** Writes one uncompressed 8-bit monochrome camera frame to `/cam0/image_raw` (or `/cam1/image_raw`). */
+    fun writeMono8Image(timestampNs: Long, width: Int, height: Int, mono8: ByteArray, camIndex: Int = 0) {
         require(mono8.size >= width * height) { "mono8 buffer shorter than width*height" }
         val (sec, nsec) = splitTime(timestampNs)
-        val seq = imageSeq++
+        val isCam1 = camIndex == 1
+        val connId = if (isCam1) CONN_IMAGE_CAM1 else CONN_IMAGE
+        val seq = if (isCam1) imageCam1Seq++ else imageSeq++
 
-        if (!imageConnWritten) {
+        if (isCam1) {
+            if (!imageCam1ConnWritten) {
+                writeConnectionIntoChunk(CONN_IMAGE_CAM1, TOPIC_IMAGE_CAM1, IMAGE_TYPE, IMAGE_MD5, IMAGE_DEF)
+                imageCam1ConnWritten = true
+            }
+        } else if (!imageConnWritten) {
             writeConnectionIntoChunk(CONN_IMAGE, TOPIC_IMAGE, IMAGE_TYPE, IMAGE_MD5, IMAGE_DEF)
             imageConnWritten = true
         }
 
-        val frameId = "cam0".toByteArray(Charsets.US_ASCII)
+        val frameId = (if (isCam1) "cam1" else "cam0").toByteArray(Charsets.US_ASCII)
         val encoding = "mono8".toByteArray(Charsets.US_ASCII)
         val pixelBytes = width * height
         val msgLen = 4 + 8 + (4 + frameId.size) + 4 + 4 + (4 + encoding.size) + 1 + 4 + (4 + pixelBytes)
@@ -149,7 +160,7 @@ class RosBagWriter(private val outFile: File) : AutoCloseable {
         payload.putInt(pixelBytes)
         payload.put(mono8, 0, pixelBytes)
 
-        appendMessageToChunk(CONN_IMAGE, timestampNs, sec, nsec, payload.array())
+        appendMessageToChunk(connId, timestampNs, sec, nsec, payload.array())
     }
 
     /** Writes one IMU measurement (`gx,gy,gz` rad/s, `ax,ay,az` m/s^2) to `/imu0`. */
@@ -257,6 +268,11 @@ class RosBagWriter(private val outFile: File) : AutoCloseable {
             var connCount = 0
             if (imageConnWritten) {
                 val (h, d) = buildConnectionRecord(CONN_IMAGE, TOPIC_IMAGE, IMAGE_TYPE, IMAGE_MD5, IMAGE_DEF)
+                writeRecordToFile(h, d)
+                connCount++
+            }
+            if (imageCam1ConnWritten) {
+                val (h, d) = buildConnectionRecord(CONN_IMAGE_CAM1, TOPIC_IMAGE_CAM1, IMAGE_TYPE, IMAGE_MD5, IMAGE_DEF)
                 writeRecordToFile(h, d)
                 connCount++
             }

@@ -150,4 +150,45 @@ class RosBagWriterTest {
         assertTrue(yaml.contains("tagCols: 6"))
         assertTrue(yaml.contains("tagSize: 0.022000"))
     }
+
+    @Test
+    fun writesStereoRos1BagWithCam0Cam1AndImuTopics() {
+        val bag = File(tmp.root, "test_stereo_kalibr.bag")
+        val mono0 = ByteArray(8 * 6) { it.toByte() }
+        val mono1 = ByteArray(6 * 4) { (it * 3).toByte() }
+
+        RosBagWriter(bag).use { writer ->
+            writer.writeImu(20_000_000_000L, 0.0, 0.0, 0.0, 0.0, 0.0, 9.81)
+            writer.writeMono8Image(20_010_000_000L, 8, 6, mono0, camIndex = 0)
+            writer.writeMono8Image(20_011_000_000L, 6, 4, mono1, camIndex = 1)
+        }
+
+        val raw = bag.readBytes()
+        val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        bb.position(13)
+        val bhLen = bb.int
+        val bhFields = parseFields(raw, bb.position(), bhLen)
+        val indexPos = ByteBuffer.wrap(bhFields["index_pos"]!!).order(ByteOrder.LITTLE_ENDIAN).long
+        val connCount = ByteBuffer.wrap(bhFields["conn_count"]!!).order(ByteOrder.LITTLE_ENDIAN).int
+        assertEquals(3, connCount)
+
+        bb.position(indexPos.toInt())
+        val topics = HashSet<String>()
+        while (bb.position() < raw.size) {
+            val rhLen = bb.int
+            val rhFields = parseFields(raw, bb.position(), rhLen)
+            bb.position(bb.position() + rhLen)
+            val rdLen = bb.int
+            val rdStart = bb.position()
+            bb.position(rdStart + rdLen)
+            if (rhFields["op"]!![0] == 0x07.toByte()) {
+                val cData = parseFields(raw, rdStart, rdLen)
+                topics.add(String(cData["topic"]!!, Charsets.US_ASCII))
+            }
+        }
+        assertEquals(
+            setOf(RosBagWriter.TOPIC_IMAGE, RosBagWriter.TOPIC_IMAGE_CAM1, RosBagWriter.TOPIC_IMU),
+            topics,
+        )
+    }
 }

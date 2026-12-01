@@ -29,8 +29,10 @@ class SessionRecorder(
     private val metaJson: String,
     private val dirPrefix: String = "imu-calib-",
     private val imageEveryN: Int = 1,
+    private val stereoMode: Boolean = false,
 ) {
     private var captureCount = 0L
+    private var captureCountCam1 = 0L
 
     @Volatile var sessionDir: File? = null
         private set
@@ -38,18 +40,22 @@ class SessionRecorder(
     @Volatile var savedFrames = 0
         private set
 
+    @Volatile var savedFramesCam1 = 0
+        private set
+
     @Volatile var droppedFrames = 0
         private set
 
     private val lock = Any()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "imucalib-rec") }
-    private val queue = ArrayBlockingQueue<QueuedFrame>(8)
+    private val queue = ArrayBlockingQueue<QueuedFrame>(if (stereoMode) 16 else 8)
     private var framesWriter: BufferedWriter? = null
+    private var framesCam1Writer: BufferedWriter? = null
     private var imuWriter: BufferedWriter? = null
     private var imuRunning = false
     private var sensorManager: SensorManager? = null
 
-    private data class QueuedFrame(val nv21: ByteArray, val w: Int, val h: Int, val tsNs: Long)
+    private data class QueuedFrame(val camIdx: Int, val nv21: ByteArray, val w: Int, val h: Int, val tsNs: Long)
 
     private val imuListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
@@ -75,6 +81,11 @@ class SessionRecorder(
         framesWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(File(dir, "frames.csv")), Charsets.UTF_8))
         framesWriter?.write("frame,ts_ns,jpeg\n")
         framesWriter?.flush()
+        if (stereoMode) {
+            framesCam1Writer = BufferedWriter(OutputStreamWriter(FileOutputStream(File(dir, "frames_cam1.csv")), Charsets.UTF_8))
+            framesCam1Writer?.write("frame,ts_ns,jpeg\n")
+            framesCam1Writer?.flush()
+        }
         imuWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(File(dir, "imu.csv")), Charsets.UTF_8))
         imuWriter?.write("type,ts_ns,x,y,z\n")
         imuWriter?.flush()
@@ -106,10 +117,13 @@ class SessionRecorder(
     }
 
     /** Copy YUV planes while [img] is valid; JPEG-encode and write on the IO thread. */
-    fun capture(img: Image) {
-        if (sessionDir == null || savedFrames >= MAX_FRAMES) return
-        val wantImage = imageEveryN > 0 && (imageEveryN == 1 || captureCount % imageEveryN == 0L)
-        captureCount++
+    fun capture(img: Image, camIdx: Int = 0) {
+        if (sessionDir == null) return
+        if (camIdx == 1 && !stereoMode) return
+        val curSaved = if (camIdx == 0) savedFrames else savedFramesCam1
+        if (curSaved >= MAX_FRAMES) return
+        val count = if (camIdx == 0) captureCount++ else captureCountCam1++
+        val wantImage = imageEveryN > 0 && (imageEveryN == 1 || count % imageEveryN == 0L)
         if (!wantImage) return
 
         val w = img.width
@@ -134,7 +148,7 @@ class SessionRecorder(
                 nv21[p++] = uBuf.get(uvRow + col * uPlane.pixelStride)
             }
         }
-        if (!queue.offer(QueuedFrame(nv21, w, h, img.timestamp))) {
+        if (!queue.offer(QueuedFrame(camIdx, nv21, w, h, img.timestamp))) {
             droppedFrames++
         }
     }
@@ -155,18 +169,24 @@ class SessionRecorder(
 
     private fun writeFrame(f: QueuedFrame) {
         val dir = sessionDir ?: return
-        val idx = savedFrames
+        val isCam1 = f.camIdx == 1
+        val idx = if (isCam1) savedFramesCam1 else savedFrames
         try {
             val bos = ByteArrayOutputStream(256 * 1024)
             YuvImage(f.nv21, ImageFormat.NV21, f.w, f.h, null)
                 .compressToJpeg(Rect(0, 0, f.w, f.h), 90, bos)
-            val name = "f%05d.jpg".format(idx)
+            val name = if (isCam1) "c1_%05d.jpg".format(idx) else "f%05d.jpg".format(idx)
             File(dir, name).writeBytes(bos.toByteArray())
             synchronized(lock) {
-                framesWriter?.write("$idx,${f.tsNs},$name\n")
-                if (savedFrames % 10 == 0) framesWriter?.flush()
+                if (isCam1) {
+                    framesCam1Writer?.write("$idx,${f.tsNs},$name\n")
+                    if (savedFramesCam1 % 10 == 0) framesCam1Writer?.flush()
+                } else {
+                    framesWriter?.write("$idx,${f.tsNs},$name\n")
+                    if (savedFrames % 10 == 0) framesWriter?.flush()
+                }
             }
-            savedFrames++
+            if (isCam1) savedFramesCam1++ else savedFrames++
         } catch (e: Exception) {
             Log.w(TAG, "frame write failed", e)
         }
@@ -177,17 +197,19 @@ class SessionRecorder(
         val dir = sessionDir
         sessionDir = null
         queue.clear()
-        queue.offer(QueuedFrame(ByteArray(0), 0, 0, 0L))
+        queue.offer(QueuedFrame(0, ByteArray(0), 0, 0, 0L))
         io.shutdown()
         try { io.awaitTermination(3, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
         synchronized(lock) {
             try { framesWriter?.flush(); framesWriter?.close() } catch (_: Exception) {}
+            try { framesCam1Writer?.flush(); framesCam1Writer?.close() } catch (_: Exception) {}
             try { imuWriter?.flush(); imuWriter?.close() } catch (_: Exception) {}
             framesWriter = null
+            framesCam1Writer = null
             imuWriter = null
         }
         if (dir != null) {
-            Log.i(TAG, "session stopped: ${dir.absolutePath} frames=$savedFrames dropped=$droppedFrames")
+            Log.i(TAG, "session stopped: ${dir.absolutePath} cam0=$savedFrames cam1=$savedFramesCam1 dropped=$droppedFrames")
         }
     }
 

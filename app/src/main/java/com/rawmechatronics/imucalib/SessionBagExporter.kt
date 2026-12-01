@@ -17,7 +17,12 @@ object SessionBagExporter {
         val width: Int,
         val height: Int,
         val imuRateHz: Double,
-    )
+        val imageCountCam1: Int = 0,
+        val widthCam1: Int = 0,
+        val heightCam1: Int = 0,
+    ) {
+        val isStereo: Boolean get() = imageCountCam1 > 0
+    }
 
     private data class ImuRaw(val tsNs: Long, val x: Double, val y: Double, val z: Double)
     private data class MergedImu(
@@ -25,7 +30,7 @@ object SessionBagExporter {
         val gx: Double, val gy: Double, val gz: Double,
         val ax: Double, val ay: Double, val az: Double,
     )
-    private data class FrameRef(val tsNs: Long, val file: File)
+    private data class FrameRef(val tsNs: Long, val file: File, val camIndex: Int)
 
     fun export(
         sessionDir: File,
@@ -33,6 +38,7 @@ object SessionBagExporter {
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): Result {
         val framesCsv = File(sessionDir, "frames.csv")
+        val framesCam1Csv = File(sessionDir, "frames_cam1.csv")
         val imuCsv = File(sessionDir, "imu.csv")
         require(framesCsv.isFile) { "Missing frames.csv in ${sessionDir.name}" }
         require(imuCsv.isFile) { "Missing imu.csv in ${sessionDir.name}" }
@@ -42,12 +48,20 @@ object SessionBagExporter {
         require(imuSamples.isNotEmpty()) { "No usable IMU samples in imu.csv" }
 
         onProgress(0.15f, "Scanning camera frames…")
-        val frameRefs = loadFrameRefs(sessionDir, framesCsv)
-        require(frameRefs.isNotEmpty()) { "No recorded JPEG frames in ${sessionDir.name}" }
+        val frameRefs = ArrayList<FrameRef>(1024)
+        frameRefs.addAll(loadFrameRefs(sessionDir, framesCsv, camIndex = 0))
+        if (framesCam1Csv.isFile) {
+            frameRefs.addAll(loadFrameRefs(sessionDir, framesCam1Csv, camIndex = 1))
+        }
+        frameRefs.sortBy { it.tsNs }
+        require(frameRefs.any { it.camIndex == 0 }) { "No recorded JPEG frames in ${sessionDir.name}" }
 
         var width = 0
         var height = 0
+        var width1 = 0
+        var height1 = 0
         var writtenImages = 0
+        var writtenImages1 = 0
         var writtenImu = 0
         var rgbBuf = IntArray(0)
         var monoBuf = ByteArray(0)
@@ -59,7 +73,7 @@ object SessionBagExporter {
             var done = 0
             var lastReportedPct = -1
 
-            // Interleave /imu0 and /cam0/image_raw in strict timestamp order for optimal bag locality.
+            // Interleave /imu0, /cam0/image_raw, and optional /cam1/image_raw in strict timestamp order.
             while (ii < imuSamples.size || fi < frameRefs.size) {
                 val writeImuNext = ii < imuSamples.size &&
                     (fi >= frameRefs.size || imuSamples[ii].tsNs <= frameRefs[fi].tsNs)
@@ -74,7 +88,11 @@ object SessionBagExporter {
                         val w = bmp.width
                         val h = bmp.height
                         if (w > 0 && h > 0) {
-                            if (width == 0) { width = w; height = h }
+                            if (f.camIndex == 1) {
+                                if (width1 == 0) { width1 = w; height1 = h }
+                            } else {
+                                if (width == 0) { width = w; height = h }
+                            }
                             val px = w * h
                             if (rgbBuf.size < px) rgbBuf = IntArray(px)
                             if (monoBuf.size < px) monoBuf = ByteArray(px)
@@ -86,8 +104,8 @@ object SessionBagExporter {
                                 val b = c and 0xff
                                 monoBuf[k] = ((77 * r + 150 * g + 29 * b) ushr 8).toByte()
                             }
-                            writer.writeMono8Image(f.tsNs, w, h, monoBuf)
-                            writtenImages++
+                            writer.writeMono8Image(f.tsNs, w, h, monoBuf, camIndex = f.camIndex)
+                            if (f.camIndex == 1) writtenImages1++ else writtenImages++
                         }
                         bmp.recycle()
                     }
@@ -96,7 +114,8 @@ object SessionBagExporter {
                 val pct = 20 + (done * 75) / totalEvents.coerceAtLeast(1)
                 if (pct != lastReportedPct && (pct % 5 == 0 || done == totalEvents)) {
                     lastReportedPct = pct
-                    onProgress(pct / 100f, "Writing Kalibr .bag ($writtenImages imgs, $writtenImu IMU)…")
+                    val camTxt = if (writtenImages1 > 0) "$writtenImages+$writtenImages1 stereo imgs" else "$writtenImages imgs"
+                    onProgress(pct / 100f, "Writing Kalibr .bag ($camTxt, $writtenImu IMU)…")
                 }
             }
         }
@@ -106,10 +125,10 @@ object SessionBagExporter {
             (imuSamples.last().tsNs - imuSamples.first().tsNs) * 1e-9
         } else 0.0
         val imuRateHz = if (imuSpanS > 0.1) (imuSamples.size - 1) / imuSpanS else 200.0
-        return Result(outBag, writtenImages, writtenImu, width, height, imuRateHz)
+        return Result(outBag, writtenImages, writtenImu, width, height, imuRateHz, writtenImages1, width1, height1)
     }
 
-    private fun loadFrameRefs(sessionDir: File, framesCsv: File): List<FrameRef> {
+    private fun loadFrameRefs(sessionDir: File, framesCsv: File, camIndex: Int): List<FrameRef> {
         val out = ArrayList<FrameRef>(512)
         framesCsv.bufferedReader().use { br ->
             val hdr = br.readLine()?.split(',') ?: return emptyList()
@@ -125,15 +144,16 @@ object SessionBagExporter {
                 if (ts <= 0L) continue
                 val explicit = if (iJpeg >= 0) cols.getOrNull(iJpeg)?.trim().orEmpty() else ""
                 val idx = if (iFrame >= 0) cols.getOrNull(iFrame)?.trim()?.toIntOrNull() else null
-                val name = explicit.ifEmpty { if (idx != null) "f%05d.jpg".format(idx) else "" }
+                val name = explicit.ifEmpty {
+                    if (idx != null) (if (camIndex == 1) "c1_%05d.jpg" else "f%05d.jpg").format(idx) else ""
+                }
                 if (name.isEmpty()) continue
                 val file = File(sessionDir, name)
                 if (file.isFile && file.length() > 100L) {
-                    out.add(FrameRef(ts, file))
+                    out.add(FrameRef(ts, file, camIndex))
                 }
             }
         }
-        out.sortBy { it.tsNs }
         return out
     }
 

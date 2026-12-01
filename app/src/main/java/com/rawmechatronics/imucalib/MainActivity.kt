@@ -76,6 +76,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private var settings: CaptureSettings? = null
     private var info: CameraInfo? = null
+    private var activeStereo: StereoRig? = null
     private var cameraStarted = false
     private var aprilDetector: AprilGridDetector? = null
     private var aprilRecorder: AprilGridRecorder? = null
@@ -125,6 +126,7 @@ class MainActivity : Activity(), SensorEventListener {
             pipeline,
             onError = { msg -> main.post { status("camera: $msg") } },
             onSizeFailed = { size -> main.post { status("camera refused $size") } },
+            secondaryImageListener = pipeline.secondaryListener,
         )
 
         preview = TextureView(this)
@@ -384,18 +386,35 @@ class MainActivity : Activity(), SensorEventListener {
         val st = settings ?: CaptureSettings.load(this)
         val ids = CameraInfo.backCameraIds(mgr)
         if (ids.isEmpty()) { status("No back cameras reported"); return }
+        val stereoRig = StereoRig.discover(mgr, st.targetFps, 960)
         val cams = ids.mapNotNull { id ->
             runCatching { CameraInfo.query(mgr, id, st.targetFps, 960, preferHighestResolution = false) }.getOrNull()
         }
         if (cams.isEmpty()) { status("No usable back cameras found"); return }
-        val curId = info?.id ?: st.cameraId.ifBlank { cams.first().id }
-        val labels = cams.map { c ->
-            (if (c.id == curId) "✓ " else "") + c.label
-        }.toTypedArray()
+        val curKey = if (activeStereo != null) activeStereo!!.prefKey else (info?.id ?: st.cameraId.ifBlank { cams.first().id })
+        val labels = ArrayList<String>()
+        if (stereoRig != null) {
+            labels += (if (curKey == stereoRig.prefKey) "✓ " else "") + stereoRig.label
+        }
+        for (c in cams) {
+            labels += (if (c.id == curKey) "✓ " else "") + c.label
+        }
         AlertDialog.Builder(this)
-            .setTitle("Select camera lens")
-            .setItems(labels) { _, i ->
-                val picked = cams[i]
+            .setTitle("Select camera lens (or Stereo rig)")
+            .setItems(labels.toTypedArray()) { _, i ->
+                if (stereoRig != null && i == 0) {
+                    CaptureSettings.prefs(this).edit()
+                        .putString("camera_id", stereoRig.prefKey)
+                        .apply()
+                    getSharedPreferences("imu_calib", MODE_PRIVATE).edit()
+                        .putString("analysis_size", "max")
+                        .apply()
+                    VendorIntrinsics.ensure(this, stereoRig.widePhysicalId, stereoRig.wideInfo.manualFocus && st.manualFocus, st.focusDiopters, forceRefresh = true)
+                    status("Switching to ${stereoRig.label}…")
+                    reopenCamera()
+                    return@setItems
+                }
+                val picked = cams[if (stereoRig != null) i - 1 else i]
                 CaptureSettings.prefs(this).edit()
                     .putString("camera_id", picked.id)
                     .apply { if (!picked.manualFocus) putBoolean("manual_focus", false) }
@@ -627,7 +646,11 @@ class MainActivity : Activity(), SensorEventListener {
         val st = settings ?: CaptureSettings.load(this).also { settings = it }
         val ids = CameraInfo.backCameraIds(mgr)
         if (ids.isEmpty()) { status("No back camera"); return }
-        val inf = CameraInfo.query(
+        val stereo = if (StereoRig.isStereoKey(st.cameraId)) {
+            StereoRig.discover(mgr, st.targetFps, 960)
+        } else null
+        activeStereo = stereo
+        val inf = stereo?.wideInfo ?: CameraInfo.query(
             mgr,
             st.cameraId.takeIf { it in ids } ?: ids.first(),
             st.targetFps,
@@ -636,7 +659,7 @@ class MainActivity : Activity(), SensorEventListener {
         )
         runCatching {
             File(filesDir, "camera_info.txt").writeText(
-                inf.label + "\n" +
+                (stereo?.label ?: inf.label) + "\n" +
                     "analysis=" + inf.analysisSizes.take(6).joinToString { "${it.width}x${it.height}" } + "\n",
             )
         }
@@ -648,13 +671,17 @@ class MainActivity : Activity(), SensorEventListener {
             ?: inf.analysisSizes.firstOrNull()
         if (chosen == null) { status("No analysis size"); return }
         activeAnalysis = chosen
-        camera.open(inf, preview.surfaceTexture!!, chosen, st)
-        lensBtn.text = "Lens: ${inf.shortLabel}"
-        resolutionBtn.text = "Res: ${chosen.width}x${chosen.height}"
+        camera.open(inf, preview.surfaceTexture!!, chosen, st, stereo = stereo)
+        lensBtn.text = if (stereo != null) "Lens: ${stereo.shortLabel}" else "Lens: ${inf.shortLabel}"
+        resolutionBtn.text = if (stereo != null) {
+            "Res: ${chosen.width}x${chosen.height}+${stereo.uwAnalysisSize.width}x${stereo.uwAnalysisSize.height}"
+        } else {
+            "Res: ${chosen.width}x${chosen.height}"
+        }
         updateExposureLabels()
         updateFocusLabel()
         Log.i(TAG, "OIS off=${inf.hasOisOff} EIS off=${inf.hasStabilizationOff} distortion off=${inf.hasDistortionOff}")
-        Log.i(TAG, "camera ${inf.label} analysis $chosen")
+        Log.i(TAG, "camera ${stereo?.label ?: inf.label} analysis $chosen")
         preview.post { fitPreviewToBox(); gridOverlay?.invalidate() }
     }
 
@@ -715,25 +742,32 @@ class MainActivity : Activity(), SensorEventListener {
         if (rec != null || exporting) return
         val st = settings ?: return
         val inf = info
+        val stereo = activeStereo
         val target = aprilTargetConfig()
         val meta = JSONObject()
-            .put("kind", "camera_imu_calibration")
+            .put("kind", if (stereo != null) "stereo_camera_imu_calibration" else "camera_imu_calibration")
+            .put("stereo", stereo != null)
             .put("april_cols", target.cols)
             .put("april_rows", target.rows)
             .put("april_tag_mm", target.tagMm)
             .put("april_spacing", target.spacing)
-            .put("camera", inf?.label ?: "")
-            .put("camera_id", inf?.id ?: st.cameraId)
-            .put("lens_role", inf?.lensRole ?: "wide")
+            .put("camera", stereo?.label ?: (inf?.label ?: ""))
+            .put("camera_id", stereo?.logicalCameraId ?: (inf?.id ?: st.cameraId))
+            .put("cam0_physical_id", stereo?.widePhysicalId ?: (inf?.id ?: ""))
+            .put("cam1_physical_id", stereo?.uwPhysicalId ?: "")
+            .put("cam0_crop", camera.wideCropDesc)
+            .put("cam1_crop", camera.uwCropDesc)
+            .put("lens_role", if (stereo != null) "stereo_wide_uw" else (inf?.lensRole ?: "wide"))
             .put("exposure_us", if (st.manualExposure) st.exposureUs else 0)
             .put("iso", if (st.manualExposure) st.iso else 0)
             .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
             .put("analysis", activeAnalysis?.let { "${it.width}x${it.height}" } ?: "")
+            .put("analysis_cam1", stereo?.uwAnalysisSize?.let { "${it.width}x${it.height}" } ?: "")
             .put("focus_diopters", if (inf?.manualFocus == true) st.focusDiopters.toDouble() else 0.0)
             .put("recorded_by", "imucalib")
             .put("duration_s", maxDurationS)
             .toString(2)
-        val r = SessionRecorder(this, meta, dirPrefix = "imu-calib-", imageEveryN = 1)
+        val r = SessionRecorder(this, meta, dirPrefix = "imu-calib-", imageEveryN = 1, stereoMode = stereo != null)
         r.start()
         rec = r
         recDir = r.sessionDir
@@ -802,11 +836,13 @@ class MainActivity : Activity(), SensorEventListener {
         pickSessionBtn.isEnabled = true
         val q = quality()
         val frames = r.savedFrames
+        val frames1 = r.savedFramesCam1
         val seenPct = if (recFrames > 0) 100 * recSeen / recFrames else 0
         if (dir == null) { status("Recording failed."); return }
         val aprilPct = if (aprilFrames > 0) 100 * aprilSeen / aprilFrames else 0
+        val frameSummary = if (frames1 > 0) "$frames cam0 + $frames1 cam1 stereo frames" else "$frames frames"
         status(
-            "Recorded $frames frames, board seen $seenPct%" +
+            "Recorded $frameSummary, board seen $seenPct%" +
                 (if (aprilFrames > 0) " (AprilGrid $aprilPct%, ${aprilDetector?.lastTags ?: 0} tags)" else "") +
                 ".\n${q.describe()}" +
                 (if (q.ready) "\nExcitation looks great — tap Export latest .bag." else "\nLow excitation: ${missingText(q)} (you can still export .bag)."),
@@ -901,7 +937,7 @@ class MainActivity : Activity(), SensorEventListener {
                         )
                     }
                     val runScript = File(outDir, "run_kalibr.sh").apply {
-                        writeText(kalibrScript(out.bagFile.name))
+                        writeText(kalibrScript(out.bagFile.name, stereo = out.isStereo))
                     }
                     val filesToExport = ArrayList<File>().apply {
                         add(out.bagFile)
@@ -912,25 +948,44 @@ class MainActivity : Activity(), SensorEventListener {
                     }
                     val exported = exportToDownloads(outDir.name, *filesToExport.toTypedArray())
                     val mb = out.bagFile.length() / (1024.0 * 1024.0)
+                    val camLines = if (out.isStereo) {
+                        String.format(
+                            Locale.US,
+                            "  cam0 (Wide): %d (%dx%d mono8) · /cam0/image_raw\n" +
+                                "  cam1 (UW):   %d (%dx%d mono8) · /cam1/image_raw\n",
+                            out.imageCount, out.width, out.height,
+                            out.imageCountCam1, out.widthCam1, out.heightCam1,
+                        )
+                    } else {
+                        String.format(
+                            Locale.US,
+                            "  images: %d (%dx%d mono8) · /cam0/image_raw\n",
+                            out.imageCount, out.width, out.height,
+                        )
+                    }
                     val summary = String.format(
                         Locale.US,
-                        "Kalibr bundle ready (%.1f MB)\n" +
+                        "Kalibr %sbundle ready (%.1f MB)\n" +
                             "  bag: %s\n" +
-                            "  images: %d (%dx%d mono8) · /cam0/image_raw\n" +
+                            camLines +
                             "  IMU: %d samples (%.1f Hz) · /imu0\n" +
                             "  imu.yaml: %s\n" +
                             "  target: %dx%d AprilGrid (%.1f mm, spacing %.2f)\n" +
                             "  folder: %s\n",
-                        mb, out.bagFile.name, out.imageCount, out.width, out.height,
+                        if (out.isStereo) "STEREO " else "",
+                        mb, out.bagFile.name,
                         out.imuCount, out.imuRateHz, imuSource,
                         target.cols, target.rows, target.tagMm, target.spacing,
                         exported ?: outDir.absolutePath,
                     )
-                    status("Exported Kalibr .bag bundle to ${exported ?: outDir.absolutePath}")
+                    val topicsFlag = if (out.isStereo) "/cam0/image_raw /cam1/image_raw" else "/cam0/image_raw"
+                    val modelsFlag = if (out.isStereo) "pinhole-radtan pinhole-radtan" else "pinhole-radtan"
+                    val syncFlag = if (out.isStereo) " --approx-sync 0.02" else ""
+                    status("Exported Kalibr ${if (out.isStereo) "stereo " else ""}.bag bundle to ${exported ?: outDir.absolutePath}")
                     results.text = summary + "\nOn your PC, copy that folder and run:\n" +
                         "  bash run_kalibr.sh\n\n" +
                         "Or manually inside stereolabs/kalibr:\n" +
-                        "  kalibr_calibrate_cameras --dont-show-report --bag ${out.bagFile.name} --topics /cam0/image_raw --models pinhole-radtan --target aprilgrid_target.yaml\n" +
+                        "  kalibr_calibrate_cameras --dont-show-report$syncFlag --bag ${out.bagFile.name} --topics $topicsFlag --models $modelsFlag --target aprilgrid_target.yaml\n" +
                         "  kalibr_calibrate_imu_camera --dont-show-report --bag ${out.bagFile.name} --cam ${out.bagFile.name.removeSuffix(".bag")}-camchain.yaml --imu imu.yaml --target aprilgrid_target.yaml\n"
                 }.onFailure { err ->
                     Log.e(TAG, "ROS bag export failed", err)
@@ -953,17 +1008,20 @@ class MainActivity : Activity(), SensorEventListener {
         rateHz.coerceIn(50.0, 1000.0),
     )
 
-    private fun kalibrScript(bagName: String): String {
+    private fun kalibrScript(bagName: String, stereo: Boolean = false): String {
         val stem = bagName.removeSuffix(".bag")
+        val topics = if (stereo) "/cam0/image_raw /cam1/image_raw" else "/cam0/image_raw"
+        val models = if (stereo) "pinhole-radtan pinhole-radtan" else "pinhole-radtan"
+        val syncOpt = if (stereo) " --approx-sync 0.02" else ""
         return """#!/usr/bin/env bash
 set -euo pipefail
 DIR="${'$'}(cd "${'$'}(dirname "${'$'}0")" && pwd)"
 docker run --rm -v "${'$'}DIR:/data" -w /data stereolabs/kalibr:latest bash -lc '
   source /catkin_ws/devel/setup.bash
-  kalibr_calibrate_cameras --dont-show-report \
+  kalibr_calibrate_cameras --dont-show-report$syncOpt \
     --bag "$bagName" \
-    --topics /cam0/image_raw \
-    --models pinhole-radtan \
+    --topics $topics \
+    --models $models \
     --target aprilgrid_target.yaml
   kalibr_calibrate_imu_camera --dont-show-report \
     --bag "$bagName" \
@@ -971,7 +1029,7 @@ docker run --rm -v "${'$'}DIR:/data" -w /data stereolabs/kalibr:latest bash -lc 
     --imu imu.yaml \
     --target aprilgrid_target.yaml
 '
-echo "Done! Load ${stem}-camchain-imucam.yaml into your VIO/SLAM stack."
+echo "Done! Load ${stem}-camchain-imucam.yaml into EasyScanner -> Settings -> Calibration -> Load calibrations..."
 """
     }
 

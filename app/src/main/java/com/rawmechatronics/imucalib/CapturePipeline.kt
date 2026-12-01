@@ -19,6 +19,25 @@ class CapturePipeline(
 
     @Volatile var recorder: SessionRecorder? = null
     @Volatile var frameListener: ((Image) -> Unit)? = null
+    @Volatile var cam1FrameCount: Int = 0
+        private set
+
+    /** Secondary Camera2 listener for physical Ultrawide (`cam1`) in stereo calibration mode. */
+    val secondaryListener = ImageReader.OnImageAvailableListener { reader ->
+        val img = try {
+            reader.acquireLatestImage()
+        } catch (_: IllegalStateException) {
+            null
+        } ?: return@OnImageAvailableListener
+        try {
+            cam1FrameCount++
+            recorder?.capture(img, camIdx = 1)
+        } catch (t: Throwable) {
+            Log.w(TAG, "cam1 frame callback error", t)
+        } finally {
+            img.close()
+        }
+    }
 
     override fun onImageAvailable(reader: ImageReader) {
         val img = try {
@@ -28,7 +47,7 @@ class CapturePipeline(
         } ?: return
         try {
             val ts = img.timestamp
-            recorder?.capture(img)
+            recorder?.capture(img, camIdx = 0)
             frameListener?.invoke(img)
             onFrame(ts)
         } catch (t: Throwable) {
