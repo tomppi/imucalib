@@ -38,6 +38,9 @@ data class IntrinsicsGuess(
 data class CameraInfo(
     val id: String,
     val label: String,
+    val shortLabel: String,
+    val lensRole: String,
+    val focalMm: Float?,
     val sensorOrientation: Int,
     /** YUV sizes with the sensor's aspect that reach the target fps, largest first. */
     val analysisSizes: List<Size>,
@@ -108,14 +111,29 @@ data class CameraInfo(
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val fNorm = if (focal != null && phys != null && phys.width > 0.1f) focal / phys.width else null
+            val role = when {
+                fNorm != null && fNorm < 0.50f -> "Ultrawide"
+                fNorm != null && fNorm > 1.15f -> "Tele"
+                else -> "Wide"
+            }
             val label = buildString {
-                append("camera ").append(id)
-                focal?.let { append(" · f %.2f mm".format(it)) }
+                append("cam ").append(id).append(" · ").append(role)
+                focal?.let { append(" (%.2f mm)".format(java.util.Locale.US, it)) }
                 append(" · ").append(active.width()).append('x').append(active.height())
+                if (minFocus <= 0f) append(" · fixed")
+            }
+            val shortLabel = buildString {
+                append(id).append(" · ").append(role)
+                focal?.let { append(" %.1fmm".format(java.util.Locale.US, it)) }
             }
             return CameraInfo(
                 id = id,
                 label = label,
+                shortLabel = shortLabel,
+                lensRole = role.lowercase(java.util.Locale.US),
+                focalMm = focal,
                 sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 analysisSizes = analysis,
                 previewSize = preview,
@@ -205,6 +223,14 @@ class CameraController(
     @Volatile var focusSettled = false
         private set
 
+    /** Actual delivered sensor exposure time (ns) reported by Camera2 TotalCaptureResult. */
+    @Volatile var actualExposureNs: Long = 0L
+        private set
+
+    /** Actual delivered sensor ISO reported by Camera2 TotalCaptureResult. */
+    @Volatile var actualIso: Int = 0
+        private set
+
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
@@ -216,6 +242,8 @@ class CameraController(
             focusSettled = request.get(CaptureRequest.CONTROL_AF_MODE) == CameraMetadata.CONTROL_AF_MODE_OFF ||
                 af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
                 af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExposureNs = it }
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIso = it }
         }
     }
 
@@ -340,7 +368,7 @@ class CameraController(
             } else {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
             }
-            if (st.manualExposure && inf.manualSensor) {
+            if (st.manualExposure && (inf.manualSensor || inf.exposureRangeNs != null || SamsungCameraVendor.available)) {
                 val exp = (st.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
                 val iso = inf.isoRange?.clamp(st.iso) ?: st.iso
                 b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)

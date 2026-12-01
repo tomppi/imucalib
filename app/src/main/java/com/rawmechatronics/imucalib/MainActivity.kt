@@ -61,6 +61,7 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var startBtn: Button
     private lateinit var bagBtn: Button
     private lateinit var pickSessionBtn: Button
+    private lateinit var lensBtn: Button
     private lateinit var resolutionBtn: Button
     private lateinit var targetBtn: Button
     private lateinit var noiseBtn: Button
@@ -186,15 +187,23 @@ class MainActivity : Activity(), SensorEventListener {
         root.addView(previewBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f))
         root.addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val lensRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lensBtn = Button(this).apply {
+            text = "Lens: Wide"
+            setOnClickListener { showLensMenu() }
+        }
         resolutionBtn = Button(this).apply {
             text = "Resolution: highest"
             setOnClickListener { showResolutionMenu() }
         }
+        lensRow.addView(lensBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f))
+        lensRow.addView(resolutionBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f))
+        root.addView(lensRow)
+
+        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         targetBtn = Button(this).apply {
             setOnClickListener { showTargetDialog() }
         }
-        topRow.addView(resolutionBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         topRow.addView(targetBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(topRow)
         updateTargetLabel()
@@ -314,6 +323,7 @@ class MainActivity : Activity(), SensorEventListener {
         startBtn.isEnabled = !running
         bagBtn.isEnabled = !running
         pickSessionBtn.isEnabled = !running
+        lensBtn.isEnabled = !running
         resolutionBtn.isEnabled = !running
         targetBtn.isEnabled = !running
     }
@@ -345,51 +355,174 @@ class MainActivity : Activity(), SensorEventListener {
 
     // ---------------------------------------------------------------- Camera controls & target config
 
+    private fun formatShutter(us: Int): String {
+        if (us <= 0) return "Auto"
+        val denom = Math.round(1_000_000.0 / us).toInt().coerceAtLeast(1)
+        val ms = us / 1000.0
+        return if (us <= 10_000) {
+            String.format(Locale.US, "1/%ds (%.2gms)", denom, ms)
+        } else {
+            String.format(Locale.US, "1/%ds (%.1fms)", denom, ms)
+        }
+    }
+
     private fun updateExposureLabels() {
         val p = CaptureSettings.prefs(this)
         val manual = p.getBoolean("manual_exposure", false)
-        val us = p.getInt("exposure_us", 8000)
-        val iso = p.getInt("iso", 400)
+        val us = p.getInt("exposure_us", 500)
+        val iso = p.getInt("iso", 1600)
         if (::exposureBtn.isInitialized) {
-            exposureBtn.text = if (manual) "Exposure: ${us / 1000.0} ms" else "Exposure: Auto"
+            exposureBtn.text = if (manual) "Shutter: ${formatShutter(us)}" else "Shutter: Auto"
         }
         if (::isoBtn.isInitialized) {
             isoBtn.text = if (manual) "ISO: $iso" else "ISO: Auto"
         }
     }
 
+    private fun showLensMenu() {
+        if (rec != null || exporting) { status("Stop recording/export before switching lenses"); return }
+        val st = settings ?: CaptureSettings.load(this)
+        val ids = CameraInfo.backCameraIds(mgr)
+        if (ids.isEmpty()) { status("No back cameras reported"); return }
+        val cams = ids.mapNotNull { id ->
+            runCatching { CameraInfo.query(mgr, id, st.targetFps, 960, preferHighestResolution = false) }.getOrNull()
+        }
+        if (cams.isEmpty()) { status("No usable back cameras found"); return }
+        val curId = info?.id ?: st.cameraId.ifBlank { cams.first().id }
+        val labels = cams.map { c ->
+            (if (c.id == curId) "✓ " else "") + c.label
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Select camera lens")
+            .setItems(labels) { _, i ->
+                val picked = cams[i]
+                CaptureSettings.prefs(this).edit()
+                    .putString("camera_id", picked.id)
+                    .apply { if (!picked.manualFocus) putBoolean("manual_focus", false) }
+                    .apply()
+                getSharedPreferences("imu_calib", MODE_PRIVATE).edit()
+                    .putString("analysis_size", "max")
+                    .apply()
+                VendorIntrinsics.ensure(this, picked.id, picked.manualFocus && st.manualFocus, st.focusDiopters, forceRefresh = true)
+                status("Switching to ${picked.label}…")
+                reopenCamera()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showExposureMenu() {
-        if (rec != null || exporting) { status("Stop recording/export before changing exposure"); return }
-        val labels = arrayOf("Auto exposure", "0.5 ms", "1 ms", "2 ms", "4 ms", "8 ms", "16 ms")
-        val us = intArrayOf(0, 500, 1000, 2000, 4000, 8000, 16000)
-        AlertDialog.Builder(this).setTitle("Camera exposure").setItems(labels) { _, i ->
-            if (i == 0) {
-                CaptureSettings.prefs(this).edit().putBoolean("manual_exposure", false).apply()
-            } else {
+        if (rec != null || exporting) { status("Stop recording/export before changing shutter speed"); return }
+        val labels = arrayOf(
+            "Auto shutter",
+            "1/4000 s (0.25 ms)",
+            "1/2000 s (0.5 ms)",
+            "1/1000 s (1 ms)",
+            "1/500 s (2 ms)",
+            "1/250 s (4 ms)",
+            "1/125 s (8 ms)",
+            "1/60 s (16.7 ms)",
+            "1/30 s (33.3 ms)",
+            "Custom shutter (µs)…",
+        )
+        val us = intArrayOf(0, 250, 500, 1000, 2000, 4000, 8000, 16667, 33333, -1)
+        AlertDialog.Builder(this).setTitle("Shutter speed").setItems(labels) { _, i ->
+            val v = us[i]
+            when {
+                v == 0 -> {
+                    CaptureSettings.prefs(this).edit().putBoolean("manual_exposure", false).apply()
+                    updateExposureLabels()
+                    status("Shutter set to Auto. Reopening camera…")
+                    reopenCamera()
+                }
+                v < 0 -> showCustomExposureDialog()
+                else -> {
+                    CaptureSettings.prefs(this).edit()
+                        .putBoolean("manual_exposure", true)
+                        .putInt("exposure_us", v)
+                        .apply()
+                    updateExposureLabels()
+                    status("Shutter set to ${formatShutter(v)}. Reopening camera…")
+                    reopenCamera()
+                }
+            }
+        }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showCustomExposureDialog() {
+        val range = info?.exposureRangeNs
+        val minUs = ((range?.lower ?: 80_000L) / 1000L).toInt().coerceAtLeast(50)
+        val maxUs = ((range?.upper ?: 33_333_000L) / 1000L).toInt().coerceAtMost(500_000)
+        val curUs = CaptureSettings.prefs(this).getInt("exposure_us", 500)
+        val et = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(curUs.toString())
+            hint = "$minUs–$maxUs µs (e.g. 500 = 1/2000 s)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Custom shutter speed (µs)")
+            .setMessage("Supported range for ${info?.shortLabel ?: "camera"}: $minUs–$maxUs µs\n(500 µs = 1/2000 s, 2000 µs = 1/500 s)")
+            .setView(et)
+            .setPositiveButton("Apply") { _, _ ->
+                val parsed = et.text.toString().trim().toIntOrNull()?.coerceIn(minUs, maxUs) ?: return@setPositiveButton
                 CaptureSettings.prefs(this).edit()
                     .putBoolean("manual_exposure", true)
-                    .putInt("exposure_us", us[i])
+                    .putInt("exposure_us", parsed)
                     .apply()
+                updateExposureLabels()
+                status("Shutter set to ${formatShutter(parsed)}. Reopening camera…")
+                reopenCamera()
             }
-            updateExposureLabels()
-            status("Exposure set. Reopening camera…")
-            reopenCamera()
-        }.show()
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showIsoMenu() {
         if (rec != null || exporting) { status("Stop recording/export before changing ISO"); return }
-        val labels = arrayOf("100", "200", "400", "800", "1600", "3200")
-        val values = intArrayOf(100, 200, 400, 800, 1600, 3200)
+        val labels = arrayOf("50", "100", "200", "400", "800", "1600", "3200", "Custom ISO…")
+        val values = intArrayOf(50, 100, 200, 400, 800, 1600, 3200, -1)
         AlertDialog.Builder(this).setTitle("ISO (manual exposure)").setItems(labels) { _, i ->
+            val v = values[i]
+            if (v < 0) {
+                showCustomIsoDialog()
+                return@setItems
+            }
             CaptureSettings.prefs(this).edit()
                 .putBoolean("manual_exposure", true)
-                .putInt("iso", values[i])
+                .putInt("iso", v)
                 .apply()
             updateExposureLabels()
-            status("ISO set. Reopening camera…")
+            status("ISO set to $v. Reopening camera…")
             reopenCamera()
-        }.show()
+        }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showCustomIsoDialog() {
+        val range = info?.isoRange
+        val minIso = range?.lower ?: 50
+        val maxIso = range?.upper ?: 6400
+        val curIso = CaptureSettings.prefs(this).getInt("iso", 1600)
+        val et = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(curIso.toString())
+            hint = "$minIso–$maxIso"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Custom ISO")
+            .setMessage("Supported ISO range: $minIso–$maxIso")
+            .setView(et)
+            .setPositiveButton("Apply") { _, _ ->
+                val parsed = et.text.toString().trim().toIntOrNull()?.coerceIn(minIso, maxIso) ?: return@setPositiveButton
+                CaptureSettings.prefs(this).edit()
+                    .putBoolean("manual_exposure", true)
+                    .putInt("iso", parsed)
+                    .apply()
+                updateExposureLabels()
+                status("ISO set to $parsed. Reopening camera…")
+                reopenCamera()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private data class AprilTargetConfig(
@@ -516,7 +649,8 @@ class MainActivity : Activity(), SensorEventListener {
         if (chosen == null) { status("No analysis size"); return }
         activeAnalysis = chosen
         camera.open(inf, preview.surfaceTexture!!, chosen, st)
-        resolutionBtn.text = "Resolution: ${chosen.width}x${chosen.height}"
+        lensBtn.text = "Lens: ${inf.shortLabel}"
+        resolutionBtn.text = "Res: ${chosen.width}x${chosen.height}"
         updateExposureLabels()
         updateFocusLabel()
         Log.i(TAG, "OIS off=${inf.hasOisOff} EIS off=${inf.hasStabilizationOff} distortion off=${inf.hasDistortionOff}")
@@ -589,9 +723,13 @@ class MainActivity : Activity(), SensorEventListener {
             .put("april_tag_mm", target.tagMm)
             .put("april_spacing", target.spacing)
             .put("camera", inf?.label ?: "")
+            .put("camera_id", inf?.id ?: st.cameraId)
+            .put("lens_role", inf?.lensRole ?: "wide")
+            .put("exposure_us", if (st.manualExposure) st.exposureUs else 0)
+            .put("iso", if (st.manualExposure) st.iso else 0)
             .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
             .put("analysis", activeAnalysis?.let { "${it.width}x${it.height}" } ?: "")
-            .put("focus_diopters", st.focusDiopters.toDouble())
+            .put("focus_diopters", if (inf?.manualFocus == true) st.focusDiopters.toDouble() else 0.0)
             .put("recorded_by", "imucalib")
             .put("duration_s", maxDurationS)
             .toString(2)
@@ -614,7 +752,8 @@ class MainActivity : Activity(), SensorEventListener {
                 val sessionDir = r.sessionDir
                 if (sessionDir != null) {
                     aprilRecorder = AprilGridRecorder(sessionDir)
-                    writeCameraModelJson(File(sessionDir, "camera_model.json"), cm, st.focusDiopters.toDouble(), st.cameraId)
+                    val activeCamId = inf?.id ?: st.cameraId.ifBlank { "0" }
+                    writeCameraModelJson(File(sessionDir, "camera_model.json"), cm, st.focusDiopters.toDouble(), activeCamId)
                 }
                 aprilSeen = 0
                 aprilFrames = 0
@@ -860,13 +999,15 @@ echo "Done! Load ${stem}-camchain-imucam.yaml into your VIO/SLAM stack."
     )
 
     private fun cameraModel(): CameraModel? {
+        val activeId = info?.id
         val f = File(filesDir, "live_intrinsics.json")
         if (f.exists()) {
             try {
                 val j = JSONObject(f.readText())
+                val jsonId = j.optString("camera_id", "")
                 val w = j.optDouble("width", 0.0)
                 val h = j.optDouble("height", 0.0)
-                if (w > 1.0 && h > 1.0) {
+                if (w > 1.0 && h > 1.0 && (activeId == null || jsonId.isBlank() || jsonId == activeId)) {
                     val dstW = activeAnalysis?.width ?: 640
                     val dstH = activeAnalysis?.height ?: 480
                     val sx = dstW.toDouble() / w
@@ -1053,6 +1194,13 @@ echo "Done! Load ${stem}-camchain-imucam.yaml into your VIO/SLAM stack."
 
     private fun updateFocusLabel() {
         if (!::focusBtn.isInitialized) return
+        val inf = info
+        if (inf != null && !inf.manualFocus) {
+            focusBtn.text = "Focus: Fixed (∞)"
+            focusBtn.isEnabled = false
+            return
+        }
+        focusBtn.isEnabled = true
         val st = settings
         focusBtn.text = if (st?.manualFocus == true)
             String.format(Locale.US, "Unlock focus (%.1f dpt)", st.focusDiopters)
@@ -1061,6 +1209,7 @@ echo "Done! Load ${stem}-camchain-imucam.yaml into your VIO/SLAM stack."
 
     private fun toggleFocusLock() {
         if (rec != null || exporting) { status("Stop the recording/export first."); return }
+        if (info?.manualFocus == false) { status("This lens is fixed-focus (hyperfocal)."); return }
         val st = settings ?: return
         val prefs = CaptureSettings.prefs(this)
         if (st.manualFocus) {
@@ -1089,7 +1238,10 @@ echo "Done! Load ${stem}-camchain-imucam.yaml into your VIO/SLAM stack."
     private fun showCameraModel() {
         val m = cameraModel()
         if (m == null) { status("Camera model not available yet."); return }
+        val actExpUs = (camera.actualExposureNs / 1000L).toInt()
+        val actIso = camera.actualIso
         val text = StringBuilder()
+            .append("lens: ${info?.label ?: "?"}\n")
             .append("model: pinhole + radial-tangential\n")
             .append("resolution: ${m.width}x${m.height}\n")
             .append(String.format(Locale.US, "fx %.3f  fy %.3f\n", m.fx, m.fy))
@@ -1099,6 +1251,7 @@ echo "Done! Load ${stem}-camchain-imucam.yaml into your VIO/SLAM stack."
             .append("p1 ${m.dist.getOrElse(2) { 0.0 }}\n")
             .append("p2 ${m.dist.getOrElse(3) { 0.0 }}\n")
             .append("source: ${m.source}\n")
+            .append("actual shutter: ${if (actExpUs > 0) formatShutter(actExpUs) else "?"}  ISO: ${if (actIso > 0) actIso else "?"}\n")
             .append("OIS: ${if (info?.hasOisOff == true) "disabled" else "not supported"}\n")
             .append("EIS: ${if (info?.hasStabilizationOff == true) "disabled" else "not supported"}\n")
             .append("distortion correction: ${if (info?.hasDistortionOff == true) "off" else "not supported"}")

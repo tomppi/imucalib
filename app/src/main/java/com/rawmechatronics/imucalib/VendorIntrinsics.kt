@@ -12,11 +12,14 @@ import java.io.File
  * for the live AprilGrid preview overlay and bundle metadata.
  */
 object VendorIntrinsics {
-    fun ensure(ctx: Context, cameraId: String, manualFocus: Boolean, focusDiopters: Float) {
+    fun ensure(ctx: Context, cameraId: String, manualFocus: Boolean, focusDiopters: Float, forceRefresh: Boolean = false) {
         val out = File(ctx.filesDir, "live_intrinsics.json")
-        if (out.exists()) return
         val mgr = ctx.getSystemService(CameraManager::class.java) ?: return
         val id = cameraId.ifBlank { CameraInfo.backCameraIds(mgr).firstOrNull() ?: return }
+        if (!forceRefresh && out.exists()) {
+            val existingId = runCatching { JSONObject(out.readText()).optString("camera_id", "") }.getOrDefault("")
+            if (existingId == id) return
+        }
         val c = try { mgr.getCameraCharacteristics(id) } catch (_: Throwable) { return }
         val active = c.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
             ?: c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
