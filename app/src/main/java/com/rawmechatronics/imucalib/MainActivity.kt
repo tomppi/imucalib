@@ -386,35 +386,36 @@ class MainActivity : Activity(), SensorEventListener {
         val st = settings ?: CaptureSettings.load(this)
         val ids = CameraInfo.backCameraIds(mgr)
         if (ids.isEmpty()) { status("No back cameras reported"); return }
-        val stereoRig = StereoRig.discover(mgr, st.targetFps, 960)
+        val stereoRigs = StereoRig.discoverAll(mgr, st.targetFps, 960)
         val cams = ids.mapNotNull { id ->
             runCatching { CameraInfo.query(mgr, id, st.targetFps, 960, preferHighestResolution = false) }.getOrNull()
         }
         if (cams.isEmpty()) { status("No usable back cameras found"); return }
         val curKey = if (activeStereo != null) activeStereo!!.prefKey else (info?.id ?: st.cameraId.ifBlank { cams.first().id })
         val labels = ArrayList<String>()
-        if (stereoRig != null) {
-            labels += (if (curKey == stereoRig.prefKey) "✓ " else "") + stereoRig.label
+        for (rig in stereoRigs) {
+            labels += (if (curKey == rig.prefKey) "✓ " else "") + rig.label
         }
         for (c in cams) {
             labels += (if (c.id == curKey) "✓ " else "") + c.label
         }
         AlertDialog.Builder(this)
-            .setTitle("Select camera lens (or Stereo rig)")
+            .setTitle("Select Stereo pair or single lens")
             .setItems(labels.toTypedArray()) { _, i ->
-                if (stereoRig != null && i == 0) {
+                if (i < stereoRigs.size) {
+                    val pickedRig = stereoRigs[i]
                     CaptureSettings.prefs(this).edit()
-                        .putString("camera_id", stereoRig.prefKey)
+                        .putString("camera_id", pickedRig.prefKey)
                         .apply()
                     getSharedPreferences("imu_calib", MODE_PRIVATE).edit()
                         .putString("analysis_size", "max")
                         .apply()
-                    VendorIntrinsics.ensure(this, stereoRig.widePhysicalId, stereoRig.wideInfo.manualFocus && st.manualFocus, st.focusDiopters, forceRefresh = true)
-                    status("Switching to ${stereoRig.label}…")
+                    VendorIntrinsics.ensure(this, pickedRig.widePhysicalId, pickedRig.wideInfo.manualFocus && st.manualFocus, st.focusDiopters, forceRefresh = true)
+                    status("Switching to ${pickedRig.label}…")
                     reopenCamera()
                     return@setItems
                 }
-                val picked = cams[if (stereoRig != null) i - 1 else i]
+                val picked = cams[i - stereoRigs.size]
                 CaptureSettings.prefs(this).edit()
                     .putString("camera_id", picked.id)
                     .apply { if (!picked.manualFocus) putBoolean("manual_focus", false) }
@@ -647,7 +648,7 @@ class MainActivity : Activity(), SensorEventListener {
         val ids = CameraInfo.backCameraIds(mgr)
         if (ids.isEmpty()) { status("No back camera"); return }
         val stereo = if (StereoRig.isStereoKey(st.cameraId)) {
-            StereoRig.discover(mgr, st.targetFps, 960)
+            StereoRig.discover(mgr, st.targetFps, 960, preferredKey = st.cameraId)
         } else null
         activeStereo = stereo
         val inf = stereo?.wideInfo ?: CameraInfo.query(
