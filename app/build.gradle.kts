@@ -20,6 +20,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Installable directly without a separate release keystore.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
