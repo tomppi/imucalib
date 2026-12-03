@@ -215,6 +215,8 @@ class CameraController(
     private var preview: Surface? = null
     private var info: CameraInfo? = null
     private var stereoRig: StereoRig? = null
+    private var previewPhysicalRefused = false
+    @Volatile private var loggedPhysicalStreams = false
     private var settings: CaptureSettings? = null
     private var analysisSize: Size? = null
 
@@ -262,6 +264,17 @@ class CameraController(
                 phys[rig.uwPhysicalId]?.get(CaptureResult.SCALER_CROP_REGION)?.let { r ->
                     uwCropDesc = "${r.left},${r.top},${r.width()},${r.height()}"
                 }
+                if (!loggedPhysicalStreams) {
+                    loggedPhysicalStreams = true
+                    val activePhys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                    val pwFocal = phys[rig.widePhysicalId]?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                    val puFocal = phys[rig.uwPhysicalId]?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                    Log.i(
+                        TAG,
+                        "Stereo physical results: keys=${phys.keys} active=$activePhys " +
+                            "primary(${rig.widePhysicalId}) f=$pwFocal mm, secondary(${rig.uwPhysicalId}) f=$puFocal mm",
+                    )
+                }
             }
         }
     }
@@ -278,6 +291,8 @@ class CameraController(
         val gen = generation
         this.info = info
         this.stereoRig = stereo
+        this.previewPhysicalRefused = false
+        this.loggedPhysicalStreams = false
         this.settings = settings
         this.analysisSize = analysis
         this.texture = texture
@@ -342,7 +357,12 @@ class CameraController(
         secondaryReader = r1
 
         val outputs = ArrayList<OutputConfiguration>(3)
-        outputs += OutputConfiguration(surface)
+        val pinPreviewPhysical = rig != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P && !previewPhysicalRefused
+        outputs += OutputConfiguration(surface).apply {
+            if (pinPreviewPhysical) {
+                setPhysicalCameraId(rig!!.widePhysicalId)
+            }
+        }
         outputs += OutputConfiguration(r.surface).apply {
             if (rig != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                 setPhysicalCameraId(rig.widePhysicalId)
@@ -369,6 +389,11 @@ class CameraController(
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     if (reader !== r) return
+                    if (pinPreviewPhysical) {
+                        previewPhysicalRefused = true
+                        startSession()
+                        return
+                    }
                     onSizeFailed(size)
                 }
             },
